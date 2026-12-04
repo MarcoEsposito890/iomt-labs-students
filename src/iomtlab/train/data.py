@@ -75,7 +75,7 @@ def to_input(X, device: str | None = None) -> torch.Tensor:
     Each channel is divided by the declared full scale of the sensor
     (8 g, 1000 deg/s on the phone) and clipped to [-1, 1]: a constant known
     on the device, not a statistic of the dataset, so the node can apply it
-    too. The full scale is that of the active dataset (spec.active().scale),
+    too (no leakage). The full scale is that of the active dataset,
     for device if it has more than one ("sp" by default for TUG).
     """
     from iomtlab.spec import active

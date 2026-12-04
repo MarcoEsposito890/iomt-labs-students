@@ -25,22 +25,31 @@ def resample_to_hz(df: pd.DataFrame, target_hz: float = TARGET_HZ
     Returns (t, X, y): t (N,) in s from the first sample, X (N, 6) float32,
     y (N,) labels as strings.
     """
-    t_raw = df["timestamp"].to_numpy(dtype=np.float64) / 1000.0   # i timestamp sono in ms: passo ai secondi
-    t_raw = t_raw - t_raw[0]                       # porto l'origine dei tempi al primo campione
-    t_new = np.arange(0.0, t_raw[-1], 1.0 / target_hz)   # griglia uniforme con passo 1/target_hz
+    # 1. tempo: da ms a s, a partire da 0 (i passi nel file sono irregolari)
+    t_raw = df["timestamp"].to_numpy(dtype=np.float64) / 1000.0
+    t_raw = t_raw - t_raw[0]
+    # griglia regolare, un punto ogni 1/target_hz s (20 ms), mai oltre l'ultimo campione
+    t_new = np.arange(0.0, t_raw[-1], 1.0 / target_hz)
 
+    # 2. segnali: ogni canale è interpolato con una retta fra i due campioni
+    #    del file attorno a ogni punto della griglia; risultato (N, 6) in float32
     X_raw = df[SENSOR_CHANNELS].to_numpy(dtype=np.float64)
-    # interpolo linearmente ogni canale sui nuovi istanti, uno alla volta
     X_new = np.stack(
         [np.interp(t_new, t_raw, X_raw[:, c]) for c in range(X_raw.shape[1])],
         axis=1,
     ).astype(np.float32)
 
+    # 3. etichette: una fase non si interpola (non c'è nulla fra «seduto» e «in piedi»),
+    #    quindi ogni punto della griglia copia la fase dell'ultimo campione del file
+    #    arrivato prima o nello stesso istante.
+    #    searchsorted(..., side="right") conta quanti campioni del file hanno tempo <= t;
+    #    meno 1 dà l'indice dell'ultimo di essi; clip lo tiene fra 0 e l'ultima riga.
+    #    Es. s01_01: griglia 0.76 s → ultimo campione a 0.749 s → SEATED;
+    #                griglia 0.78 s → ultimo campione a 0.768 s → STANDING_UP.
     y_raw = df["label"].to_numpy()
-    # per ogni istante nuovo prendo l'etichetta dell'ultimo campione grezzo che non lo supera
     idx = np.clip(np.searchsorted(t_raw, t_new, side="right") - 1, 0, len(y_raw) - 1)
-    return t_new, X_new, y_raw[idx]
 
+    return t_new, X_new, y_raw[idx]
 
 def lowpass_ma(X: np.ndarray, cutoff_hz: float, fs: float = TARGET_HZ) -> np.ndarray:
     """Moving-average low-pass applied forward and backward (zero phase); returns float32.

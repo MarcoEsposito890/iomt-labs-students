@@ -105,6 +105,7 @@ def augment_batch(xb, kinds):
         xb = xb * (1 + 0.1 * torch.randn(B, 1, 1))
     if "jitter" in kinds:
         xb = xb + 0.005 * torch.randn_like(xb)
+   
     return xb
 
 
