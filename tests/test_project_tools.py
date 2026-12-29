@@ -160,3 +160,74 @@ def test_prune_retrains_on_the_scaling_of_the_network():
     with pytest.raises(ValueError):
         X.prune(m, 0.5, scaling="nonexistent")
     E.reset()
+
+
+def test_run_uses_the_blocks_it_is_given_also_in_final_test_and_test_by_group():
+    from iomtlab import experiments_nn as E
+    from iomtlab import features as F
+
+    def peak(X):
+        return np.abs(X).max(1), [f"peak_{c}" for c in range(X.shape[2])]
+
+    F.register_block("peak_test", peak)
+    W, tr, va, te = _windows()
+    try:
+        E.reset(); E.setup(W, tr, va, te)
+        E.run("default", model="forest")
+        E.run("mine", model="forest", blocks=("amplitude", "peak_test"))
+        assert E.log.loc["default", "input"] == f"{E.features().shape[1]} features"
+        assert E.log.loc["mine", "input"] == f"{4 * 6 + 6} features"
+        assert E.SETTINGS["mine"][1]["blocks"] == ("amplitude", "peak_test")
+        E.final_test("mine")
+        groups = [["s02"], ["s03"], ["s04"]]
+        assert len(E.test_by_group("mine", groups)) == 3
+        with pytest.raises(ValueError):
+            E.run("net", epochs=1, blocks=("peak_test",))
+        with pytest.raises(ValueError):
+            E.run("bad", model="forest", blocks=("nonexistent",))
+    finally:
+        F.BLOCKS.pop("peak_test", None); E.reset()
+
+
+def test_run_takes_any_scikit_learn_classifier_with_its_own_cost():
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.svm import SVC
+    from sklearn.linear_model import LogisticRegression
+    from iomtlab import experiments_nn as E
+    W, tr, va, te = _windows()
+    try:
+        E.reset(); E.setup(W, tr, va, te)
+        svm = make_pipeline(StandardScaler(), SVC(kernel="rbf"))
+        own = lambda m, nf: (m[-1].support_vectors_.shape[0] * nf * 4 / 1024, m[-1].support_vectors_.shape[0] * nf)
+        E.run("svm", model=svm, blocks=("amplitude",), cost_fn=own, svc__C=2.0)
+        assert E.log.loc["svm", "model"] == "SVC" and E.log.loc["svm", "MACs"] > 0
+        assert not hasattr(svm[-1], "support_vectors_")               # the object passed is not trained
+        E.run("logistic", model=LogisticRegression(max_iter=500))
+        assert np.isnan(E.log.loc["logistic", "KiB"]) and E.fits(E.log.loc["logistic"])
+        E.final_test("svm")
+        assert len(E.test_by_group("svm", [["s02"], ["s03"]])) == 2
+        best = E.grid("g", {"model": [svm, LogisticRegression(max_iter=500)]})
+        assert len(best) == 2
+    finally:
+        E.reset()
+
+
+def test_experiments_run_takes_any_scikit_learn_classifier():
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.svm import SVC
+    from iomtlab import experiments as X
+    rng = np.random.default_rng(0)
+    F, y = rng.normal(size=(120, 5)), np.arange(120) % 3
+    subject = np.array([f"s{i % 6}" for i in range(120)])
+    te, va = subject == "s0", subject == "s1"
+    X.reset(); X.setup(F, y, subject, [f"f{i}" for i in range(5)], ~te & ~va, va, te)
+    try:
+        svm = make_pipeline(StandardScaler(), SVC(kernel="linear"))
+        X.run("svm", model=svm, cost_fn=lambda m, nf: 3 * (nf + 1) * 4 / 1024, svc__C=0.5)
+        assert X.log.loc["svm", "model"] == "SVC" and X.log.loc["svm", "KiB"] > 0
+        X.run("forest", max_depth=3)
+        X.final_test("svm")
+    finally:
+        X.reset()
