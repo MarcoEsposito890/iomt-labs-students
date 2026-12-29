@@ -18,6 +18,8 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.base import BaseEstimator, clone
+from sklearn.pipeline import Pipeline
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import f1_score, confusion_matrix
 
@@ -98,22 +100,34 @@ def split_rows(split):
 
 
 def build(model, parameters):
-    """3 An unfitted scikit-learn model: a tree, or a forest of 50 trees by default."""
+    """3 An unfitted scikit-learn model: a tree, a forest of 50 trees by default, or a copy of a classifier of yours."""
+    if isinstance(model, BaseEstimator):
+        return clone(model).set_params(**parameters)
     if model == "tree":
         return DecisionTreeClassifier(random_state=0, **parameters)
     return RandomForestClassifier(**{"n_estimators": 50, "random_state": 0, "n_jobs": -1, **parameters})
 
 
-def cost(m, cols, rows):
-    """7 Cost: nodes, KiB (16 B per node), comparisons per window (one path per tree)."""
+def cost(m, cols, rows, own=None):
+    """7 Cost: nodes, KiB (16 B per node), comparisons per window (one path per tree).
+
+    Other classifiers: own(m, n_features) -> KiB if given, else unknown (NaN); nodes and comparisons NaN.
+    """
+    if not isinstance(m, (DecisionTreeClassifier, RandomForestClassifier)):
+        return np.nan, (np.nan if own is None else own(m, len(cols))), np.nan
     trees = m.estimators_ if hasattr(m, "estimators_") else [m]
     nodes = sum(t.tree_.node_count for t in trees)
     comparisons = sum(t.decision_path(D["X"][rows][:, cols]).sum(axis=1).mean() - 1 for t in trees)
     return nodes, nodes * 16 / 1024, float(comparisons)
 
 
-def run(name, model="forest", features="all", split="subject", **parameters):
-    """One experiment, one row in the log."""
+def run(name, model="forest", features="all", split="subject", cost_fn=None, **parameters):
+    """One experiment, one row in the log.
+
+    model: "forest", "tree" or any scikit-learn classifier, e.g. make_pipeline(StandardScaler(), SVC());
+    parameters go to the forest/tree, or to set_params of your classifier.
+    cost_fn: for a classifier that is not a tree, fn(fitted model, number of features) -> KiB on the node.
+    """
     X, y = D["X"], D["y"]
     if name in log.index:
         print(f"note: «{name}» was already in the log; its row is replaced")
@@ -123,8 +137,9 @@ def run(name, model="forest", features="all", split="subject", **parameters):
     f1_train = f1_score(y[train_rows], m.predict(X[train_rows][:, cols]), average="macro")
     per_class = f1_score(y[val_rows], m.predict(X[val_rows][:, cols]), average=None,   # 5 6
                          labels=list(range(len(class_names()))), zero_division=0)
-    nodes, kib, comparisons = cost(m, cols, val_rows)                            # 7
-    log.loc[name] = [model, features if isinstance(features, str) else "+".join(features), len(cols), f1_train,   # 8
+    nodes, kib, comparisons = cost(m, cols, val_rows, cost_fn)                   # 7
+    family = model if isinstance(model, str) else type(model[-1] if isinstance(model, Pipeline) else model).__name__
+    log.loc[name] = [family, features if isinstance(features, str) else "+".join(features), len(cols), f1_train,   # 8
                      per_class.mean(), f1_train - per_class.mean(), class_names()[int(per_class.argmin())], nodes, kib, comparisons]
     SETTINGS[name] = (model, features, parameters, split)
     print(f"{name}: macro-F1 training {f1_train:.3f} · validation {per_class.mean():.3f} · {kib:.1f} KiB")

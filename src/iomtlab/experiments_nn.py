@@ -33,6 +33,8 @@ import torch.nn as nn
 from sklearn.metrics import f1_score, confusion_matrix
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.tree import DecisionTreeClassifier
+from sklearn.base import BaseEstimator, clone
+from sklearn.pipeline import Pipeline
 
 from iomtlab.spec import active
 from iomtlab.models import ExampleCNN, DeepConvLSTM, layer_profile, count_parameters
@@ -77,6 +79,7 @@ def n_classes():
 
 
 TREES = (RandomForestClassifier, DecisionTreeClassifier)
+# any scikit-learn estimator (SVC, LogisticRegression, a Pipeline, ...) is trained on features, like the trees
 
 D = {}               # filled by setup()
 # one row per experiment; never reassigned
@@ -196,15 +199,25 @@ def register_augment(name, fn):
 
 
 def is_tree(model):
-    return isinstance(model, str) and model in ("forest", "tree")
+    """True for models trained on features: "forest", "tree" or a scikit-learn estimator."""
+    return (isinstance(model, str) and model in ("forest", "tree")) or isinstance(model, BaseEstimator)
 
 
-def features():
-    """Lab 2 features of the windows (features.extract), computed once."""
-    if "F" not in D:
+#: Feature blocks of forests and trees when run gets no blocks (Lab 2).
+BLOCKS = ("amplitude", "dispersion", "dynamics", "norm")
+
+
+def features(blocks=None):
+    """Features of the windows for the given blocks (features.extract), computed once per set of blocks.
+
+    blocks: names in features.BLOCKS, yours included (features.register_block); default BLOCKS.
+    """
+    blocks = tuple(blocks or BLOCKS)
+    cache = D.setdefault("F", {})
+    if blocks not in cache:
         from iomtlab.features import extract
-        D["F"], _ = extract(D["X_raw"], blocks=("amplitude", "dispersion", "dynamics", "norm"))
-    return D["F"]
+        cache[blocks], _ = extract(D["X_raw"], blocks=blocks)
+    return cache[blocks]
 
 
 def build(model, parameters, seed):
@@ -213,16 +226,18 @@ def build(model, parameters, seed):
         return DecisionTreeClassifier(random_state=0, **parameters)
     if model == "forest":
         return RandomForestClassifier(**{"n_estimators": 50, "random_state": 0, "n_jobs": -1, **parameters})
+    if isinstance(model, BaseEstimator):
+        return clone(model).set_params(**parameters)                 # a fresh copy for every run
     if isinstance(model, str) and model not in MODELS:
-        raise ValueError(f"model is one of {list(MODELS) + ['forest', 'tree']} or a class of yours, not {model!r}")
+        raise ValueError(f"model is one of {list(MODELS) + ['forest', 'tree']} a class of yours or a scikit-learn classifier, not {model!r}")
     set_seed(seed)                                                   # before building the network
     return (MODELS[model] if isinstance(model, str) else model)(**parameters)
 
 
 def fit(m, rows, a, watch=None):
     """4 Train m on rows with the arguments a; networks return the curves (loop of Lab 4, Part 1.2)."""
-    if isinstance(m, TREES):
-        m.fit(features()[rows], D["y"][rows])
+    if isinstance(m, BaseEstimator):
+        m.fit(features(a.get("blocks"))[rows], D["y"][rows])
         return [], []
     augment = a["augment"]
     x = D["inputs"]["full scale"] if augment else D["inputs"][a["scaling"]]   # augment first, then scale
@@ -263,8 +278,14 @@ def logits_in_batches(m, x, batch=None):
 
 def scores(m, rows, a):
     """5 Class scores of the windows in rows: softmax, or predict_proba for trees."""
-    if isinstance(m, TREES):
-        return m.predict_proba(features()[rows])
+    if isinstance(m, BaseEstimator):
+        F = features(a.get("blocks"))[rows]
+        out = np.zeros((len(F), n_classes()))
+        if hasattr(m, "predict_proba"):
+            out[:, m.classes_] = m.predict_proba(F)                  # columns in class order
+        else:
+            out[np.arange(len(F)), m.predict(F)] = 1.0               # e.g. SVC without probability=True
+        return out
     m.eval()
     return torch.softmax(logits_in_batches(m, D["inputs"][a["scaling"]][rows]), dim=1).numpy()
 
@@ -274,23 +295,37 @@ def macro_f1(m, rows, a):
     return f1_score(D["y"][rows], scores(m, rows, a).argmax(1), labels=list(range(n_classes())), average=None, zero_division=0)
 
 
-def cost(m, rows):
-    """7 Cost: KiB, then parameters, MACs, RAM (networks) or nodes, comparisons (trees)."""
+def cost(m, rows, blocks=None, own=None):
+    """7 Cost: KiB, then parameters, MACs, RAM (networks) or nodes, comparisons (trees).
+
+    Other scikit-learn models: own(m, n_features) -> (KiB, MACs) if given, else unknown (NaN).
+    """
+    if isinstance(m, BaseEstimator) and not isinstance(m, TREES):
+        if own is None:
+            return np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
+        kib, macs = own(m, features(blocks).shape[1])
+        return kib, np.nan, macs, np.nan, np.nan, np.nan
     if isinstance(m, TREES):
         trees = m.estimators_ if hasattr(m, "estimators_") else [m]
         nodes = sum(t.tree_.node_count for t in trees)
-        comparisons = sum(t.decision_path(features()[rows]).sum(axis=1).mean() - 1 for t in trees)
+        comparisons = sum(t.decision_path(features(blocks)[rows]).sum(axis=1).mean() - 1 for t in trees)
         return nodes * 16 / 1024, np.nan, np.nan, np.nan, nodes, float(comparisons)   # 16 B per node (Lab 3)
     params = count_parameters(m)
     return params * 4 / 1024, params, layer_profile(m).macs, peak_activation_bytes(m) / 1024, np.nan, np.nan
 
 
 def run(name, model="cnn", epochs=15, lr=1e-3, batch=64, class_weights=True, seed=0, scaling=None,
-        augment=(), **parameters):
+        augment=(), blocks=None, cost_fn=None, **parameters):
     """One experiment, one row in the log.
 
     scaling: "standard", a name added with register_scaling, or "full scale" (only with a FULL_SCALE).
     If not given: "full scale" on the TUG (Lab 4), "standard" on any other dataset.
+    blocks: feature blocks of a forest or a tree, e.g. ("spectral", "mine") after
+    features.register_block("mine", fn); default BLOCKS. Networks read the windows, not features.
+    model: "cnn" and the other names of MODELS, a network class of yours, "forest", "tree", or any
+    scikit-learn classifier, e.g. make_pipeline(StandardScaler(), SVC()); parameters go to set_params.
+    cost_fn: for a scikit-learn model other than a tree, fn(fitted model, number of features) -> (KiB, MACs)
+    on the node; without it the cost of the row is left empty.
     """
     if scaling is None:
         scaling = "full scale" if active().name == "tug" else "standard"
@@ -302,17 +337,23 @@ def run(name, model="cnn", epochs=15, lr=1e-3, batch=64, class_weights=True, see
                          f"(call setup first; add one with register_scaling)")
     if name in log.index:
         print(f"note: «{name}» was already in the log; its row is replaced")
-    a = dict(epochs=epochs, lr=lr, batch=batch, class_weights=class_weights, seed=seed, scaling=scaling, augment=augment)
+    if blocks is not None and not is_tree(model):
+        raise ValueError("blocks is for forests, trees and scikit-learn models: networks read the windows")
+    blocks = (blocks,) if isinstance(blocks, str) else (tuple(blocks) if blocks else None)
+    a = dict(epochs=epochs, lr=lr, batch=batch, class_weights=class_weights, seed=seed, scaling=scaling, augment=augment,
+             blocks=blocks)
     t0 = time.perf_counter()
-    source = f"{features().shape[1]} features" if is_tree(model) else scaling + "".join(" + " + g for g in augment)   # 1
+    source = f"{features(blocks).shape[1]} features" if is_tree(model) else scaling + "".join(" + " + g for g in augment)   # 1
     train_rows, val_rows = D["train"], D["val"]                                                 # 2
     m = build(model, parameters, seed)                                                          # 3
     losses, f1s = fit(m, train_rows, a, watch=None if is_tree(model) else val_rows)            # 4
     f1_train = macro_f1(m, train_rows, a).mean()                                                # 5 6
     per_class = macro_f1(m, val_rows, a)
-    kib, params, macs, ram, nodes, comparisons = cost(m, val_rows)                              # 7
+    kib, params, macs, ram, nodes, comparisons = cost(m, val_rows, blocks, cost_fn)             # 7
     seconds = time.perf_counter() - t0
-    family = model if isinstance(model, str) else model.__name__
+    family = model if isinstance(model, str) else getattr(model, "__name__", type(model).__name__)
+    if isinstance(model, Pipeline):
+        family = type(model[-1]).__name__
     log.loc[name] = [family, source, f1_train, per_class.mean(), f1_train - per_class.mean(),     # 8
                      class_names()[int(per_class.argmin())], kib, params, macs, ram, nodes, comparisons,
                      int(np.argmax(f1s)) + 1 if f1s else np.nan, seconds]
@@ -320,6 +361,8 @@ def run(name, model="cnn", epochs=15, lr=1e-3, batch=64, class_weights=True, see
     if f1s:
         CURVES[name] = {"loss": losses, "F1 validation": f1s}
     print(f"{name}: macro-F1 training {f1_train:.3f} · validation {per_class.mean():.3f} · {kib:.1f} KiB · {seconds:.0f} s")
+    if pd.isna(kib):
+        print("  no cost on the node: pass cost_fn=fn(model, n_features) -> (KiB, MACs)")
     return m
 
 
